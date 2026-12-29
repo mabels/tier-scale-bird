@@ -31,8 +31,8 @@ docker run --rm ghcr.io/<owner>/zerotier:latest zerotier-cli -v
 
 ## Tags and schedule
 
-- Tag format: `<client-version>-<YYYYMMDD UTC>` and `latest`, for example
-  `1.106.6-20261229`.
+- Tag format: `<client-version>` and `latest`, for example `1.106.6`,
+  `0.86.1` and `1.16.2`.
 - Runs every Monday at 04:23 UTC (`.github/workflows/publish.yml`) and can be
   started manually with **Actions → Publish client images → Run workflow**.
 - The `plan` pre-job resolves all three versions, checks tag availability and
@@ -44,13 +44,12 @@ docker run --rm ghcr.io/<owner>/zerotier:latest zerotier-cli -v
 - Each matrix job stages only its own platform, builds and verifies it, and
   pushes the platform image by digest (no tag). Once all nine jobs succeed, a
   per-client `publish` job assembles the three verified digests into the
-  multi-platform `<version>-<YYYYMMDD>` index and `latest`.
-- Dated tags are immutable. Before building, the workflow checks GHCR and skips
-  any client whose `<version>-<YYYYMMDD>` tag already exists, so a rerun on the
-  same UTC day does not overwrite anything. `latest` only moves after a new
-  dated tag has been built, verified and pushed.
-- A weekly run with an unchanged client version still produces a new dated tag
-  (picking up base-image updates).
+  multi-platform `<version>` index and `latest`.
+- Version tags are immutable. Before building, the workflow checks GHCR and
+  skips any client whose `<version>` tag already exists. A weekly or manual run
+  with no new upstream version publishes nothing and leaves existing tags
+  untouched; `latest` only moves after a new version tag has been built,
+  verified and pushed.
 
 ## How a release is resolved and verified
 
@@ -88,10 +87,10 @@ whole pipeline:
    pushes it to GHCR by digest only (`push-by-digest=true`), then writes the
    digest file that is uploaded as a workflow artifact.
 5. **`publish`** runs once per client after all nine platform jobs succeed. It
-   rechecks that the dated tag does not exist, then `docker buildx imagetools
-   create` assembles the three platform digests under both
-   `<version>-<YYYYMMDD>` and `latest`, and verifies the resulting index has
-   exactly `linux/amd64`, `linux/arm64` and `linux/arm/v7`.
+   rechecks that the version tag does not exist, then `docker buildx imagetools
+   create` assembles the three platform digests under both `<version>` and
+   `latest`, and verifies the resulting index has exactly `linux/amd64`,
+   `linux/arm64` and `linux/arm/v7`.
 6. **`check-public`** fetches each `latest` manifest anonymously from `ghcr.io`
    to prove the images can be pulled without credentials.
 
@@ -116,7 +115,7 @@ python3 scripts/images.py --help
 python3 scripts/images.py plan --owner <owner> \
   --source-url https://github.com/<owner>/<repo> --skip-registry-check
 python3 scripts/images.py prepare --client tailscale --target amd64 \
-  --version 1.106.6 --tag-date 20261229 \
+  --version 1.106.6 \
   --source-url https://github.com/<owner>/<repo> --image ghcr.io/<owner>/tailscale
 python3 scripts/images.py build-local --client tailscale
 GHCR_USERNAME=<user> GHCR_TOKEN=<token> CLIENT=tailscale \

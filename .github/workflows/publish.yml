@@ -90,7 +90,6 @@ jobs:
           CLIENT: ${{ matrix.client }}
           TARGET: ${{ matrix.target }}
           VERSION: ${{ matrix.version }}
-          TAG_DATE: ${{ matrix.tag_date }}
           BUILD_DATE: ${{ matrix.build_date }}
           SOURCE_URL: ${{ matrix.source_url }}
           IMAGE: ${{ matrix.image }}
@@ -117,8 +116,8 @@ jobs:
           retention-days: 1
 
   # Fan-in: once all nine platform jobs have verified and pushed by digest,
-  # assemble each client's multi-platform index under the immutable dated tag
-  # and move latest.
+  # assemble each client's multi-platform index under the immutable client
+  # version tag and move latest.
   publish:
     name: Publish ${{ matrix.client }}
     needs:

@@ -64,7 +64,6 @@ VERSION_COMMANDS = {
 REQUIRED_COMMANDS = ("sh", "seq", "sleep", "sysctl", "ip", "iptables", "ip6tables")
 
 SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
-TAG_DATE_RE = re.compile(r"^\d{8}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
@@ -775,13 +774,6 @@ def validate_version(version: str) -> str:
     return value
 
 
-def validate_tag_date(value: str) -> str:
-    if not TAG_DATE_RE.fullmatch(value):
-        raise PipelineError(f"tag date must be YYYYMMDD, got {value!r}")
-    datetime.strptime(value, "%Y%m%d")
-    return value
-
-
 def validate_build_date(value: str) -> str:
     try:
         datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -827,12 +819,17 @@ def resolve_client_arg(client: str | None) -> str:
     return value
 
 
-def resolve_versions_for_plan(owner: str, tag_date: str, build_date: str, source_url: str, skip_registry_check: bool) -> list[dict[str, str]]:
+def resolve_versions_for_plan(
+    owner: str,
+    build_date: str,
+    source_url: str,
+    skip_registry_check: bool,
+) -> list[dict[str, str]]:
     creds = None if skip_registry_check else require_ghcr_creds()
     entries: list[dict[str, str]] = []
     for client in CLIENTS:
         version = resolve_latest(client)
-        tag = f"{version}-{tag_date}"
+        tag = version
         image = f"ghcr.io/{owner}/{client}"
         log(f"{client}: latest upstream release is {version} -> {image}:{tag}")
         if creds is not None and ghcr_tag_exists(image, tag, creds):
@@ -843,7 +840,6 @@ def resolve_versions_for_plan(owner: str, tag_date: str, build_date: str, source
                 "client": client,
                 "version": version,
                 "tag": tag,
-                "tag_date": tag_date,
                 "build_date": build_date,
                 "source_url": source_url,
                 "image": image,
@@ -856,11 +852,9 @@ def cmd_plan(args: argparse.Namespace) -> int:
     owner = resolve_owner(args.owner)
     source_url = args.source_url or default_source_url(owner)
     now = now_utc()
-    tag_date = validate_tag_date(args.tag_date or env("TAG_DATE") or now.strftime("%Y%m%d"))
     build_date = validate_build_date(args.build_date or env("BUILD_DATE") or iso_utc(now))
     client_entries = resolve_versions_for_plan(
         owner,
-        tag_date,
         build_date,
         source_url,
         bool(args.skip_registry_check),
@@ -896,7 +890,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
         for entry in build_entries:
             log(f"  {entry['id']}: {entry['platform']} {entry['image']}:{entry['tag']}")
     else:
-        log("nothing to build: every dated tag for today already exists")
+        log("nothing to build: every client already has its version tag in GHCR")
     return 0
 
 
@@ -905,9 +899,8 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     targets = selected_targets(args.target or env("TARGET"))
     version = validate_version(args.version or env("VERSION") or "")
     now = now_utc()
-    tag_date = validate_tag_date(args.tag_date or env("TAG_DATE") or now.strftime("%Y%m%d"))
     build_date = validate_build_date(args.build_date or env("BUILD_DATE") or iso_utc(now))
-    tag = f"{version}-{tag_date}"
+    tag = version
     source_url = args.source_url or env("SOURCE_URL")
     image = args.image or env("IMAGE")
     if not source_url or not image:
@@ -936,7 +929,6 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         "client": client,
         "version": version,
         "tag": tag,
-        "tag_date": tag_date,
         "build_date": build_date,
         "source_url": source_url,
         "image": image,
@@ -1267,7 +1259,6 @@ def build_parser() -> argparse.ArgumentParser:
     plan = subparsers.add_parser("plan", help="resolve upstream versions and build the build matrix")
     plan.add_argument("--owner", help="GHCR/repository owner (default: OWNER or GITHUB_REPOSITORY_OWNER)")
     plan.add_argument("--source-url", help="value for org.opencontainers.image.source")
-    plan.add_argument("--tag-date", help="UTC date for version tags, YYYYMMDD (default: today)")
     plan.add_argument("--build-date", help="RFC3339 timestamp for image labels (default: now)")
     plan.add_argument(
         "--github-output",
@@ -1284,7 +1275,6 @@ def build_parser() -> argparse.ArgumentParser:
     prepare.add_argument("--client", help="tailscale, netbird or zerotier (default: CLIENT)")
     prepare.add_argument("--target", help="amd64, arm or arm64 (default: TARGET; all if unset)")
     prepare.add_argument("--version", help="upstream version (default: VERSION)")
-    prepare.add_argument("--tag-date", help="UTC date for version tags, YYYYMMDD (default: TAG_DATE or today)")
     prepare.add_argument("--build-date", help="RFC3339 timestamp for image labels (default: BUILD_DATE or now)")
     prepare.add_argument("--source-url", help="value for org.opencontainers.image.source")
     prepare.add_argument("--owner", help="owner used when IMAGE is not provided")
@@ -1313,7 +1303,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     publish.add_argument("--client", help="tailscale, netbird or zerotier (default: CLIENT)")
     publish.add_argument("--image", help="target image name without tag (default: IMAGE)")
-    publish.add_argument("--tag", help="immutable version-date tag to publish (default: TAG)")
+    publish.add_argument("--tag", help="immutable version tag to publish (default: TAG)")
     publish.add_argument(
         "--digest-dir",
         help="directory containing <client>-<arch>.digest files (default: DIGEST_DIR or digests)",
