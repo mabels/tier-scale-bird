@@ -9,23 +9,23 @@ permissions:
 
 jobs:
   reset:
-    name: Delete all versions of ${{ matrix.package }}
+    name: Delete package ${{ matrix.package }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         package: [tailscale, netbird, zerotier]
     steps:
-      - name: List remaining versions
+      - name: Show package and remaining versions
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          echo "== ${{ matrix.package }}"
-          gh api "user/packages/container/${{ matrix.package }}/versions?per_page=100" --jq '.[] | {id, name, tags: (.metadata.container.tags // []), created_at, updated_at}' || true
-      - name: Delete every published version
-        uses: actions/delete-package-versions@v5
-        with:
-          package-name: ${{ matrix.package }}
-          package-type: container
-          min-versions-to-keep: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
+          echo "== package ${{ matrix.package }}"
+          gh api "user/packages/container/${{ matrix.package }}" --jq '{name, visibility, download_count, version_count}' || true
+          echo "== versions"
+          gh api "user/packages/container/${{ matrix.package }}/versions?per_page=100" --jq '.[] | {id, name, tags: (.metadata.container.tags // []), created_at}' || true
+      - name: Delete package
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api --method DELETE "user/packages/container/${{ matrix.package }}" && echo "deleted package ${{ matrix.package }}" || echo "delete package failed for ${{ matrix.package }}"
