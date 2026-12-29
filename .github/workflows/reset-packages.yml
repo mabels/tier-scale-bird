@@ -16,6 +16,12 @@ jobs:
       matrix:
         package: [tailscale, netbird, zerotier]
     steps:
+      - name: List remaining versions
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "== ${{ matrix.package }}"
+          gh api "user/packages/container/${{ matrix.package }}/versions?per_page=100" --jq '.[] | {id, name, tags: (.metadata.container.tags // []), created_at, updated_at}' || true
       - name: Delete every published version
         uses: actions/delete-package-versions@v5
         with:
