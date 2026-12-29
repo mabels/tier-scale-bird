@@ -36,8 +36,15 @@ docker run --rm ghcr.io/<owner>/zerotier:latest zerotier-cli -v
 - Runs every Monday at 04:23 UTC (`.github/workflows/publish.yml`) and can be
   started manually with **Actions → Publish client images → Run workflow**.
 - The `plan` pre-job resolves all three versions, checks tag availability and
-  emits a GitHub Actions matrix; the `build` job then runs one job per client
-  in parallel, each using the version/tag values handed down by `plan`.
+  emits a 9-job build matrix. Each combination has its own job:
+  `tailscale-x86`, `tailscale-arm`, `tailscale-arm64`, `netbird-x86`,
+  `netbird-arm`, `netbird-arm64`, `zerotier-x86`, `zerotier-arm`,
+  `zerotier-arm64` (with `x86` = `linux/amd64`, `arm` = `linux/arm/v7`). The
+  version/tag values are handed down from `plan` to every matrix job.
+- Each matrix job stages only its own platform, builds and verifies it, and
+  pushes the platform image by digest (no tag). Once all nine jobs succeed, a
+  per-client `publish` job assembles the three verified digests into the
+  multi-platform `<version>-<YYYYMMDD>` index and `latest`.
 - Dated tags are immutable. Before building, the workflow checks GHCR and skips
   any client whose `<version>-<YYYYMMDD>` tag already exists, so a rerun on the
   same UTC day does not overwrite anything. `latest` only moves after a new
@@ -60,12 +67,14 @@ whole pipeline:
      publishes for 32-bit ARM.
    - ZeroTier: newest version directory in `download.zerotier.com/RELEASES/`
      that has `amd64`, `arm64` and `armhf` Debian packages.
-2. **`prepare`** downloads each platform's artifact with `curl`, verifies the
-   Tailscale SHA-256 file and NetBird checksums, checks ZeroTier package
-   metadata (`Version`/`Architecture`), checks ELF architecture, and stages the
-   binaries per platform.
-3. **`build-local`** builds each platform with Buildx (QEMU for ARM) and loads
-   it locally. Before anything is pushed, it runs in every built image:
+2. **`prepare`** downloads the selected platform's artifact with `curl`,
+   verifies the Tailscale SHA-256 file and NetBird checksums, checks ZeroTier
+   package metadata (`Version`/`Architecture`), checks ELF architecture, and
+   stages the binaries. In CI each of the nine matrix jobs stages one target;
+   locally it defaults to all three.
+3. **`build-local`** builds each staged platform with Buildx (QEMU for the
+   emulated architectures) and loads it locally. Before anything is pushed, it
+   runs in every built image:
    - the version command of every client binary (`tailscale version`,
      `tailscaled --version`, `netbird version`, `zerotier-one -v`,
      `zerotier-cli -v`) and compares it with the expected release;
@@ -75,17 +84,23 @@ whole pipeline:
      netfilter kernel support is not available in every build sandbox);
    - an image-inspection check that `ENTRYPOINT` is unset.
    Any mismatch fails the job before the push step runs.
-4. **`push`** rechecks tag immutability, then Buildx builds and pushes the
-   three-platform index tagged with both `<version>-<YYYYMMDD>` and `latest`.
-5. **`check-public`** fetches each `latest` manifest anonymously from `ghcr.io`
+4. **`push-digest`** builds the already-verified platform image from cache and
+   pushes it to GHCR by digest only (`push-by-digest=true`), then writes the
+   digest file that is uploaded as a workflow artifact.
+5. **`publish`** runs once per client after all nine platform jobs succeed. It
+   rechecks that the dated tag does not exist, then `docker buildx imagetools
+   create` assembles the three platform digests under both
+   `<version>-<YYYYMMDD>` and `latest`, and verifies the resulting index has
+   exactly `linux/amd64`, `linux/arm64` and `linux/arm/v7`.
+6. **`check-public`** fetches each `latest` manifest anonymously from `ghcr.io`
    to prove the images can be pulled without credentials.
 
 ## Make the packages public (one-time)
 
-New GHCR packages are private by default for personal accounts, and GitHub does
-not expose a workflow/API endpoint to change package visibility. After the
-first successful push, open each package's settings and set visibility to
-**Public**:
+New GHCR packages may be private by default for personal accounts, and GitHub
+does not expose a workflow/API endpoint to change package visibility. If the
+final `Verify images are publicly pullable` job fails, open each package's
+settings and set visibility to **Public**:
 
 - Personal account: `https://github.com/users/<owner>/packages/container/<image>/settings`
 - Organization: `https://github.com/orgs/<owner>/packages/container/<image>/settings`
@@ -100,21 +115,24 @@ instructions until anonymous pulls work for all three `latest` images.
 python3 scripts/images.py --help
 python3 scripts/images.py plan --owner <owner> \
   --source-url https://github.com/<owner>/<repo> --skip-registry-check
-python3 scripts/images.py prepare --client tailscale --version 1.106.6 \
-  --tag-date 20261229 --source-url https://github.com/<owner>/<repo> \
-  --image ghcr.io/<owner>/tailscale
+python3 scripts/images.py prepare --client tailscale --target amd64 \
+  --version 1.106.6 --tag-date 20261229 \
+  --source-url https://github.com/<owner>/<repo> --image ghcr.io/<owner>/tailscale
 python3 scripts/images.py build-local --client tailscale
+GHCR_USERNAME=<user> GHCR_TOKEN=<token> CLIENT=tailscale \
+  DIGEST_OUTPUT=digests/tailscale-x86.digest \
+  python3 scripts/images.py push-digest
 python3 scripts/images.py check-public --owner <owner>
 ```
 
 `prepare` and `build-local` require Docker with Buildx (and QEMU/binfmt for
-cross-platform builds); `push` and registry tag checks also require
-`GHCR_USERNAME` and `GHCR_TOKEN`.
+cross-platform builds); `push-digest`, `publish`, and registry tag checks also
+require `GHCR_USERNAME` and `GHCR_TOKEN`.
 
 ## Repository layout
 
 ```text
 .github/workflows/publish.yml   weekly + manual workflow
 docker/<client>/Dockerfile      one image definition per client
-scripts/images.py               resolve, prepare, build, verify, push, check-public
+scripts/images.py               resolve, prepare, build, verify, push-digest, publish, check-public
 ```

@@ -30,9 +30,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CLIENTS = ("tailscale", "netbird", "zerotier")
 
 TARGETS = (
-    {"platform": "linux/amd64", "target": "amd64"},
-    {"platform": "linux/arm64", "target": "arm64"},
-    {"platform": "linux/arm/v7", "target": "arm"},
+    {"platform": "linux/amd64", "target": "amd64", "arch": "x86"},
+    {"platform": "linux/arm/v7", "target": "arm", "arch": "arm"},
+    {"platform": "linux/arm64", "target": "arm64", "arch": "arm64"},
 )
 
 ELF_ARCH = {
@@ -66,6 +66,7 @@ REQUIRED_COMMANDS = ("sh", "seq", "sleep", "sysctl", "ip", "iptables", "ip6table
 SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 TAG_DATE_RE = re.compile(r"^\d{8}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 CURL_FETCH = [
     "curl",
@@ -549,8 +550,14 @@ def ghcr_tag_exists(image: str, tag: str, creds: tuple[str, str]) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def target_names() -> list[str]:
-    return [target["target"] for target in TARGETS]
+def selected_targets(target_arg: str | None) -> list[dict[str, str]]:
+    if not target_arg:
+        return list(TARGETS)
+    for config in TARGETS:
+        if target_arg in (config["target"], config["arch"]):
+            return [config]
+    valid = ", ".join(config["target"] for config in TARGETS)
+    raise PipelineError(f"unknown target {target_arg!r}; expected one of: {valid}")
 
 
 def elf_arch(path: Path) -> tuple[int, int]:
@@ -699,8 +706,11 @@ def extract_zerotier(
     os.symlink("zerotier-one", destination / "zerotier-cli")
 
 
-def prepare_tailscale(version: str, rootfs: Path, scratch: Path) -> None:
-    for target in target_names():
+def prepare_tailscale(
+    version: str, rootfs: Path, scratch: Path, targets: list[dict[str, str]]
+) -> None:
+    for config in targets:
+        target = config["target"]
         url = tailscale_url(version, TAILSCALE_ARCHES[target])
         checksum_url = url + ".sha256"
         checksum_text = curl_text(checksum_url).strip().split()
@@ -712,10 +722,13 @@ def prepare_tailscale(version: str, rootfs: Path, scratch: Path) -> None:
         extract_tailscale(archive, rootfs / target, target)
 
 
-def prepare_netbird(version: str, rootfs: Path, scratch: Path) -> None:
+def prepare_netbird(
+    version: str, rootfs: Path, scratch: Path, targets: list[dict[str, str]]
+) -> None:
     urls, checksums_url = resolve_netbird_artifacts(version)
     checksums = parse_checksums(curl_text(checksums_url))
-    for target in target_names():
+    for config in targets:
+        target = config["target"]
         url = urls[target]
         asset_name = url.rsplit("/", 1)[-1]
         expected = checksums.get(asset_name)
@@ -731,10 +744,13 @@ def prepare_netbird(version: str, rootfs: Path, scratch: Path) -> None:
         extract_netbird(archive, rootfs / target, target)
 
 
-def prepare_zerotier(version: str, rootfs: Path, scratch: Path) -> None:
+def prepare_zerotier(
+    version: str, rootfs: Path, scratch: Path, targets: list[dict[str, str]]
+) -> None:
     suite, urls = resolve_zerotier_artifacts(version)
     log(f"zerotier: using Debian {suite} packages for {version}")
-    for target in target_names():
+    for config in targets:
+        target = config["target"]
         url = urls[target]
         package_name = url.rsplit("/", 1)[-1]
         package = scratch / package_name
@@ -842,25 +858,43 @@ def cmd_plan(args: argparse.Namespace) -> int:
     now = now_utc()
     tag_date = validate_tag_date(args.tag_date or env("TAG_DATE") or now.strftime("%Y%m%d"))
     build_date = validate_build_date(args.build_date or env("BUILD_DATE") or iso_utc(now))
-    entries = resolve_versions_for_plan(
+    client_entries = resolve_versions_for_plan(
         owner,
         tag_date,
         build_date,
         source_url,
         bool(args.skip_registry_check),
     )
-    matrix = {"include": entries}
+    build_entries: list[dict[str, str]] = []
+    publish_entries: list[dict[str, str]] = []
+    for entry in client_entries:
+        publish_entries.append(
+            {key: entry[key] for key in ("client", "version", "tag", "image")}
+        )
+        for config in TARGETS:
+            build_entries.append(
+                {
+                    **entry,
+                    "id": f"{entry['client']}-{config['arch']}",
+                    "arch": config["arch"],
+                    "target": config["target"],
+                    "platform": config["platform"],
+                }
+            )
+    matrix = {"include": build_entries}
+    publish_matrix = {"include": publish_entries}
     write_github_output(
         args.github_output,
         {
             "matrix": json.dumps(matrix, separators=(",", ":")),
-            "has_builds": "true" if entries else "false",
+            "publish_matrix": json.dumps(publish_matrix, separators=(",", ":")),
+            "has_builds": "true" if build_entries else "false",
         },
     )
-    if entries:
-        log("build matrix:")
-        for entry in entries:
-            log(f"  {entry['image']}:{entry['tag']} (latest updated on push)")
+    if build_entries:
+        log(f"build matrix ({len(build_entries)} jobs):")
+        for entry in build_entries:
+            log(f"  {entry['id']}: {entry['platform']} {entry['image']}:{entry['tag']}")
     else:
         log("nothing to build: every dated tag for today already exists")
     return 0
@@ -868,6 +902,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
 
 def cmd_prepare(args: argparse.Namespace) -> int:
     client = resolve_client_arg(args.client)
+    targets = selected_targets(args.target or env("TARGET"))
     version = validate_version(args.version or env("VERSION") or "")
     now = now_utc()
     tag_date = validate_tag_date(args.tag_date or env("TAG_DATE") or now.strftime("%Y%m%d"))
@@ -891,11 +926,11 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     with tempfile.TemporaryDirectory(prefix=f"tier-scale-bird-{client}-") as temp_dir:
         scratch = Path(temp_dir)
         if client == "tailscale":
-            prepare_tailscale(version, rootfs, scratch)
+            prepare_tailscale(version, rootfs, scratch, targets)
         elif client == "netbird":
-            prepare_netbird(version, rootfs, scratch)
+            prepare_netbird(version, rootfs, scratch, targets)
         elif client == "zerotier":
-            prepare_zerotier(version, rootfs, scratch)
+            prepare_zerotier(version, rootfs, scratch, targets)
 
     metadata = {
         "client": client,
@@ -905,8 +940,8 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         "build_date": build_date,
         "source_url": source_url,
         "image": image,
-        "platforms": [target["platform"] for target in TARGETS],
-        "targets": {target["target"]: target["platform"] for target in TARGETS},
+        "platforms": [config["platform"] for config in targets],
+        "targets": {config["target"]: config["platform"] for config in targets},
     }
     (context / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
     log(f"{client}: staged {version} for {', '.join(metadata['platforms'])} in {context}")
@@ -996,9 +1031,8 @@ def cmd_build_local(args: argparse.Namespace) -> int:
     metadata, context = load_metadata(args.client, args.context_root)
     client = metadata["client"]
     dockerfile = dockerfile_for(client)
-    for target in TARGETS:
-        platform = target["platform"]
-        tag = f"local/{client}:verify-{target['target']}"
+    for target, platform in metadata["targets"].items():
+        tag = f"local/{client}:verify-{target}"
         log(f"{client}: building {platform} locally for verification")
         run_streaming(
             [
@@ -1022,47 +1056,173 @@ def cmd_build_local(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_push(args: argparse.Namespace) -> int:
+def cmd_push_digest(args: argparse.Namespace) -> int:
     metadata, context = load_metadata(args.client, args.context_root)
     client = metadata["client"]
+    staged = list(metadata["targets"].items())
+    if len(staged) != 1:
+        raise PipelineError(
+            "push-digest expects exactly one prepared platform; "
+            "prepare the context with TARGET/--target first"
+        )
+    target, platform = staged[0]
+    arch = next(
+        (config["arch"] for config in TARGETS if config["target"] == target),
+        target,
+    )
     image = metadata["image"]
-    tag = metadata["tag"]
     dockerfile = dockerfile_for(client)
+    digest_output = Path(
+        args.digest_output
+        or env("DIGEST_OUTPUT")
+        or f"digests/{client}-{arch}.digest"
+    )
+    digest_output.parent.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix=f"tier-scale-bird-buildx-{client}-") as temp_dir:
+        metadata_file = Path(temp_dir) / "buildx.json"
+        log(f"{client}: pushing verified {platform} image by digest (no tag yet)")
+        run_streaming(
+            [
+                "docker",
+                "buildx",
+                "build",
+                "--platform",
+                platform,
+                "--output",
+                f"type=image,name={image},push-by-digest=true,name-canonical=true,push=true",
+                "--metadata-file",
+                str(metadata_file),
+                "--provenance=false",
+                "--sbom=false",
+                "--file",
+                str(dockerfile),
+                *build_args(metadata),
+                str(context),
+            ]
+        )
+        payload = json.loads(metadata_file.read_text(encoding="utf-8"))
+
+    digest = str(payload.get("containerimage.digest", "")).strip()
+    if not DIGEST_RE.fullmatch(digest):
+        raise PipelineError(
+            f"buildx did not report a valid containerimage.digest: {payload!r}"
+        )
+    digest_output.write_text(digest + "\n", encoding="utf-8")
+    log(f"{client}: {platform} pushed by digest {digest} -> {digest_output}")
+    return 0
+
+
+def platform_tuple(platform: str) -> tuple[str, str, str]:
+    parts = platform.split("/")
+    return (
+        parts[0] if len(parts) > 0 else "",
+        parts[1] if len(parts) > 1 else "",
+        parts[2] if len(parts) > 2 else "",
+    )
+
+
+def collect_digests(digest_dir: Path, client: str) -> dict[str, str]:
+    expected = [config["arch"] for config in TARGETS]
+    prefix = f"{client}-"
+    found: dict[str, str] = {}
+    if not digest_dir.is_dir():
+        raise PipelineError(f"digest directory does not exist: {digest_dir}")
+    for path in sorted(digest_dir.rglob("*.digest")):
+        stem = path.stem
+        if not stem.startswith(prefix):
+            continue
+        arch = stem[len(prefix) :]
+        if arch not in expected:
+            raise PipelineError(f"unexpected platform digest artifact: {path.name}")
+        if arch in found:
+            raise PipelineError(f"duplicate digest artifact for {client}-{arch}")
+        digest = path.read_text(encoding="utf-8").strip()
+        if not DIGEST_RE.fullmatch(digest):
+            raise PipelineError(f"{path} does not contain a valid sha256 digest: {digest!r}")
+        found[arch] = digest
+    missing = [arch for arch in expected if arch not in found]
+    if missing:
+        raise PipelineError(
+            f"missing platform digests for {client}: {', '.join(missing)} "
+            f"(found: {', '.join(sorted(found)) or 'none'})"
+        )
+    return found
+
+
+def cmd_publish(args: argparse.Namespace) -> int:
+    client = resolve_client_arg(args.client)
+    image = (args.image or env("IMAGE") or "").lower()
+    tag = args.tag or env("TAG")
+    if not image or not tag:
+        raise PipelineError("IMAGE and TAG (or --image/--tag) are required to publish")
     creds = require_ghcr_creds()
+    digest_dir = Path(args.digest_dir or env("DIGEST_DIR") or "digests")
+    digests = collect_digests(digest_dir, client)
 
     if ghcr_tag_exists(image, tag, creds):
-        log(f"{image}:{tag} already exists; skipping push to keep the version tag immutable")
+        log(f"{image}:{tag} already exists; skipping publish to keep the version tag immutable")
         return 0
 
-    log(f"{client}: pushing {image}:{tag} and {image}:latest")
+    sources = [f"{image}@{digests[config['arch']]}" for config in TARGETS]
+    log(f"{client}: assembling {image}:{tag} and {image}:latest from verified platform digests")
     run_streaming(
         [
             "docker",
             "buildx",
-            "build",
-            "--platform",
-            ",".join(target["platform"] for target in TARGETS),
-            "--push",
-            "--provenance=false",
-            "--sbom=false",
-            "--file",
-            str(dockerfile),
+            "imagetools",
+            "create",
             "--tag",
             f"{image}:{tag}",
             "--tag",
             f"{image}:latest",
-            *build_args(metadata),
-            str(context),
+            *sources,
         ]
     )
 
+    expected_platforms = {platform_tuple(config["platform"]) for config in TARGETS}
     for attempt in range(1, 6):
-        if ghcr_tag_exists(image, tag, creds):
-            log(f"published {image}:{tag} and moved {image}:latest")
-            return 0
-        log(f"{client}: tag not visible yet (attempt {attempt}/5), retrying")
+        status, body = ghcr_manifest_status(image, tag, creds)
+        if status == 200:
+            try:
+                index = json.loads(body)
+            except ValueError as exc:
+                raise PipelineError(f"{image}:{tag} returned an invalid manifest index: {exc}") from exc
+            actual_platforms = {
+                platform_tuple(
+                    "/".join(
+                        part
+                        for part in (
+                            str((manifest.get("platform") or {}).get("os", "")),
+                            str((manifest.get("platform") or {}).get("architecture", "")),
+                            str((manifest.get("platform") or {}).get("variant", "")),
+                        )
+                        if part
+                    )
+                )
+                for manifest in index.get("manifests", [])
+            }
+            if actual_platforms != expected_platforms:
+                raise PipelineError(
+                    f"{image}:{tag} index has platforms {sorted(actual_platforms)}, "
+                    f"expected {sorted(expected_platforms)}"
+                )
+            latest_status, _ = ghcr_manifest_status(image, "latest", creds)
+            if latest_status == 200:
+                log(
+                    f"published {image}:{tag} and {image}:latest with platforms: "
+                    f"{', '.join(config['platform'] for config in TARGETS)}"
+                )
+                return 0
+            log(f"{client}: latest tag not visible yet (attempt {attempt}/5), retrying")
+        elif status == 404:
+            log(f"{client}: tag not visible yet (attempt {attempt}/5), retrying")
+        else:
+            raise PipelineError(
+                f"unexpected GHCR response for {image}:{tag}: HTTP {status}: {body[:300]}"
+            )
         time.sleep(2)
-    raise PipelineError(f"push finished but {image}:{tag} is not visible in GHCR")
+    raise PipelineError(f"publish finished but {image}:{tag} is not visible in GHCR")
 
 
 def cmd_check_public(args: argparse.Namespace) -> int:
@@ -1109,7 +1269,10 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--source-url", help="value for org.opencontainers.image.source")
     plan.add_argument("--tag-date", help="UTC date for version tags, YYYYMMDD (default: today)")
     plan.add_argument("--build-date", help="RFC3339 timestamp for image labels (default: now)")
-    plan.add_argument("--github-output", help="append matrix and has_builds outputs to this file")
+    plan.add_argument(
+        "--github-output",
+        help="append matrix, publish_matrix and has_builds outputs to this file",
+    )
     plan.add_argument(
         "--skip-registry-check",
         action="store_true",
@@ -1117,8 +1280,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     plan.set_defaults(func=cmd_plan)
 
-    prepare = subparsers.add_parser("prepare", help="download and stage client artifacts for all platforms")
+    prepare = subparsers.add_parser("prepare", help="download and stage client artifacts for the selected platform(s)")
     prepare.add_argument("--client", help="tailscale, netbird or zerotier (default: CLIENT)")
+    prepare.add_argument("--target", help="amd64, arm or arm64 (default: TARGET; all if unset)")
     prepare.add_argument("--version", help="upstream version (default: VERSION)")
     prepare.add_argument("--tag-date", help="UTC date for version tags, YYYYMMDD (default: TAG_DATE or today)")
     prepare.add_argument("--build-date", help="RFC3339 timestamp for image labels (default: BUILD_DATE or now)")
@@ -1133,10 +1297,28 @@ def build_parser() -> argparse.ArgumentParser:
     build_local.add_argument("--context-root", default="build", help="directory with prepared contexts")
     build_local.set_defaults(func=cmd_build_local)
 
-    push = subparsers.add_parser("push", help="push the verified multi-platform image to GHCR")
-    push.add_argument("--client", help="tailscale, netbird or zerotier (default: CLIENT)")
-    push.add_argument("--context-root", default="build", help="directory with prepared contexts")
-    push.set_defaults(func=cmd_push)
+    push_digest = subparsers.add_parser(
+        "push-digest", help="push a single verified platform image to GHCR by digest"
+    )
+    push_digest.add_argument("--client", help="tailscale, netbird or zerotier (default: CLIENT)")
+    push_digest.add_argument("--context-root", default="build", help="directory with prepared contexts")
+    push_digest.add_argument(
+        "--digest-output",
+        help="file that receives the pushed sha256 digest (default: DIGEST_OUTPUT or digests/<client>-<arch>.digest)",
+    )
+    push_digest.set_defaults(func=cmd_push_digest)
+
+    publish = subparsers.add_parser(
+        "publish", help="assemble verified platform digests into the immutable version tag and latest"
+    )
+    publish.add_argument("--client", help="tailscale, netbird or zerotier (default: CLIENT)")
+    publish.add_argument("--image", help="target image name without tag (default: IMAGE)")
+    publish.add_argument("--tag", help="immutable version-date tag to publish (default: TAG)")
+    publish.add_argument(
+        "--digest-dir",
+        help="directory containing <client>-<arch>.digest files (default: DIGEST_DIR or digests)",
+    )
+    publish.set_defaults(func=cmd_publish)
 
     check_public = subparsers.add_parser("check-public", help="verify anonymous pulls of published images")
     check_public.add_argument("--owner", help="GHCR/repository owner")
