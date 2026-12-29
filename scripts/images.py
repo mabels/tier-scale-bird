@@ -991,6 +991,19 @@ def verify_image(image: str, platform: str, metadata: dict) -> None:
     if entrypoint not in ("null", "", "[]"):
         raise PipelineError(f"{image}: ENTRYPOINT must be unset, got {entrypoint!r}")
 
+    if client == "zerotier":
+        default_cmd = json.loads(
+            run_capture(
+                ["docker", "image", "inspect", "--format", "{{json .Config.Cmd}}", image]
+            ).strip()
+            or "null"
+        )
+        expected_cmd = ["zerotier-one", "/var/lib/zerotier-one"]
+        if default_cmd != expected_cmd:
+            raise PipelineError(
+                f"{image}: default CMD must be {expected_cmd}, got {default_cmd!r}"
+            )
+
     commands = [*REQUIRED_COMMANDS, *CLIENT_COMMANDS[client]]
     checks = [
         "set -eu",

@@ -18,8 +18,10 @@ images.
 - Base: `debian:trixie-slim`.
 - Every image contains `/bin/sh`, `seq`, `sleep`, `sysctl`, `ip` (iproute2),
   `iptables`, `ip6tables`, and the `ca-certificates` bundle.
-- No `ENTRYPOINT` and no hard-coded client command: the caller supplies the
-  command.
+- No `ENTRYPOINT`: the caller supplies the command. The ZeroTier image also
+  sets a default `CMD ["zerotier-one", "/var/lib/zerotier-one"]` so it can run
+  on its own, while any command passed to `docker run` (for example
+  `sleep infinity`) overrides that CMD.
 
 ```sh
 docker run --rm --cap-add NET_ADMIN --device /dev/net/tun \
@@ -27,6 +29,7 @@ docker run --rm --cap-add NET_ADMIN --device /dev/net/tun \
 
 docker run --rm ghcr.io/<owner>/netbird:latest netbird version
 docker run --rm ghcr.io/<owner>/zerotier:latest zerotier-cli -v
+docker run --rm ghcr.io/<owner>/zerotier:latest sleep infinity
 ```
 
 ## Tags and schedule
@@ -81,7 +84,8 @@ whole pipeline:
      `ip`, `iptables`, `ip6tables`) and the CA bundle, and smoke-checks `seq`,
      `sleep`, `sysctl` and `ip` (iptables is only checked for presence because
      netfilter kernel support is not available in every build sandbox);
-   - an image-inspection check that `ENTRYPOINT` is unset.
+   - an image-inspection check that `ENTRYPOINT` is unset (and, for ZeroTier,
+     that the default CMD is `zerotier-one /var/lib/zerotier-one`).
    Any mismatch fails the job before the push step runs.
 4. **`push-digest`** builds the already-verified platform image from cache and
    pushes it to GHCR by digest only (`push-by-digest=true`), then writes the

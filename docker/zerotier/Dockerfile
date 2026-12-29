@@ -26,3 +26,6 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 COPY rootfs/${TARGETARCH}/ /
+
+RUN mkdir -p /var/lib/zerotier-one
+CMD ["zerotier-one", "/var/lib/zerotier-one"]
