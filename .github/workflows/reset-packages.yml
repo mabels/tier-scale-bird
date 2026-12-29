@@ -1,0 +1,25 @@
+name: Reset published packages
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  reset:
+    name: Delete all versions of ${{ matrix.package }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [tailscale, netbird, zerotier]
+    steps:
+      - name: Delete every published version
+        uses: actions/delete-package-versions@v5
+        with:
+          package-name: ${{ matrix.package }}
+          package-type: container
+          min-versions-to-keep: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
