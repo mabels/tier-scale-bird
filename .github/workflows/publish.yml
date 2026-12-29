@@ -1,0 +1,130 @@
+name: Publish client images
+
+on:
+  schedule:
+    # Every Monday at 04:23 UTC.
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-client-images
+  cancel-in-progress: false
+
+env:
+  PYTHONUNBUFFERED: "1"
+  OWNER: ${{ github.repository_owner }}
+  SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+
+jobs:
+  plan:
+    name: Resolve upstream versions
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      has_builds: ${{ steps.plan.outputs.has_builds }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Resolve latest upstream releases and tag availability
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/images.py plan --github-output "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.client }}
+    needs: plan
+    if: needs.plan.outputs.has_builds == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Set up QEMU for arm64 and arm/v7
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64,arm
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Stage client binaries for all platforms
+        env:
+          CLIENT: ${{ matrix.client }}
+          VERSION: ${{ matrix.version }}
+          TAG_DATE: ${{ matrix.tag_date }}
+          BUILD_DATE: ${{ matrix.build_date }}
+          SOURCE_URL: ${{ matrix.source_url }}
+          IMAGE: ${{ matrix.image }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/images.py prepare
+
+      - name: Build and verify every platform before pushing
+        env:
+          CLIENT: ${{ matrix.client }}
+        run: python3 scripts/images.py build-local
+
+      - name: Push immutable version tag and latest
+        env:
+          CLIENT: ${{ matrix.client }}
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/images.py push
+
+  verify-public:
+    name: Verify images are publicly pullable
+    needs:
+      - plan
+      - build
+    if: >-
+      always() &&
+      needs.plan.result == 'success' &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Anonymous pull check against ghcr.io
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: python3 scripts/images.py check-public

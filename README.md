@@ -1,0 +1,120 @@
+# tier-scale-bird
+
+Weekly, multi-architecture container images for the latest Tailscale, NetBird and
+ZeroTier clients, published to GitHub Container Registry as three separate
+images.
+
+| Image | Client binaries on `PATH` | Upstream artifact |
+| --- | --- | --- |
+| `ghcr.io/<owner>/tailscale` | `tailscale`, `tailscaled` | Static tarball from `pkgs.tailscale.com` |
+| `ghcr.io/<owner>/netbird` | `netbird` | Linux tarball from the NetBird GitHub release |
+| `ghcr.io/<owner>/zerotier` | `zerotier-one`, `zerotier-cli` | Debian `.deb` from `download.zerotier.com` |
+
+`<owner>` is the repository owner, lowercased.
+
+## Image contents
+
+- Platforms: `linux/amd64`, `linux/arm64`, `linux/arm/v7`.
+- Base: `debian:trixie-slim`.
+- Every image contains `/bin/sh`, `seq`, `sleep`, `sysctl`, `ip` (iproute2),
+  `iptables`, `ip6tables`, and the `ca-certificates` bundle.
+- No `ENTRYPOINT` and no hard-coded client command: the caller supplies the
+  command.
+
+```sh
+docker run --rm --cap-add NET_ADMIN --device /dev/net/tun \
+  ghcr.io/<owner>/tailscale:latest sleep infinity
+
+docker run --rm ghcr.io/<owner>/netbird:latest netbird version
+docker run --rm ghcr.io/<owner>/zerotier:latest zerotier-cli -v
+```
+
+## Tags and schedule
+
+- Tag format: `<client-version>-<YYYYMMDD UTC>` and `latest`, for example
+  `1.106.6-20261229`.
+- Runs every Monday at 04:23 UTC (`.github/workflows/publish.yml`) and can be
+  started manually with **Actions → Publish client images → Run workflow**.
+- The `plan` pre-job resolves all three versions, checks tag availability and
+  emits a GitHub Actions matrix; the `build` job then runs one job per client
+  in parallel, each using the version/tag values handed down by `plan`.
+- Dated tags are immutable. Before building, the workflow checks GHCR and skips
+  any client whose `<version>-<YYYYMMDD>` tag already exists, so a rerun on the
+  same UTC day does not overwrite anything. `latest` only moves after a new
+  dated tag has been built, verified and pushed.
+- A weekly run with an unchanged client version still produces a new dated tag
+  (picking up base-image updates).
+
+## How a release is resolved and verified
+
+`scripts/images.py` uses `curl` for every network operation and drives the
+whole pipeline:
+
+1. **`plan`** resolves the newest stable, actually downloadable release:
+   - Tailscale: versions listed by `pkgs.tailscale.com/stable/` plus the latest
+     GitHub release tag, accepting only a version whose `amd64`, `arm64` and
+     `arm` static tarballs all exist. (A GitHub tag published before its static
+     tarballs is skipped.)
+   - NetBird: newest non-prerelease GitHub release containing all Linux assets.
+     The `armv6` asset is used for `linux/arm/v7` because that is what upstream
+     publishes for 32-bit ARM.
+   - ZeroTier: newest version directory in `download.zerotier.com/RELEASES/`
+     that has `amd64`, `arm64` and `armhf` Debian packages.
+2. **`prepare`** downloads each platform's artifact with `curl`, verifies the
+   Tailscale SHA-256 file and NetBird checksums, checks ZeroTier package
+   metadata (`Version`/`Architecture`), checks ELF architecture, and stages the
+   binaries per platform.
+3. **`build-local`** builds each platform with Buildx (QEMU for ARM) and loads
+   it locally. Before anything is pushed, it runs in every built image:
+   - the version command of every client binary (`tailscale version`,
+     `tailscaled --version`, `netbird version`, `zerotier-one -v`,
+     `zerotier-cli -v`) and compares it with the expected release;
+   - checks for all required commands (`/bin/sh`, `seq`, `sleep`, `sysctl`,
+     `ip`, `iptables`, `ip6tables`) and the CA bundle, and smoke-checks `seq`,
+     `sleep`, `sysctl` and `ip` (iptables is only checked for presence because
+     netfilter kernel support is not available in every build sandbox);
+   - an image-inspection check that `ENTRYPOINT` is unset.
+   Any mismatch fails the job before the push step runs.
+4. **`push`** rechecks tag immutability, then Buildx builds and pushes the
+   three-platform index tagged with both `<version>-<YYYYMMDD>` and `latest`.
+5. **`check-public`** fetches each `latest` manifest anonymously from `ghcr.io`
+   to prove the images can be pulled without credentials.
+
+## Make the packages public (one-time)
+
+New GHCR packages are private by default for personal accounts, and GitHub does
+not expose a workflow/API endpoint to change package visibility. After the
+first successful push, open each package's settings and set visibility to
+**Public**:
+
+- Personal account: `https://github.com/users/<owner>/packages/container/<image>/settings`
+- Organization: `https://github.com/orgs/<owner>/packages/container/<image>/settings`
+
+where `<image>` is `tailscale`, `netbird` or `zerotier`. Then run the workflow
+again manually. The `Verify images are publicly pullable` job fails with those
+instructions until anonymous pulls work for all three `latest` images.
+
+## Local usage
+
+```sh
+python3 scripts/images.py --help
+python3 scripts/images.py plan --owner <owner> \
+  --source-url https://github.com/<owner>/<repo> --skip-registry-check
+python3 scripts/images.py prepare --client tailscale --version 1.106.6 \
+  --tag-date 20261229 --source-url https://github.com/<owner>/<repo> \
+  --image ghcr.io/<owner>/tailscale
+python3 scripts/images.py build-local --client tailscale
+python3 scripts/images.py check-public --owner <owner>
+```
+
+`prepare` and `build-local` require Docker with Buildx (and QEMU/binfmt for
+cross-platform builds); `push` and registry tag checks also require
+`GHCR_USERNAME` and `GHCR_TOKEN`.
+
+## Repository layout
+
+```text
+.github/workflows/publish.yml   weekly + manual workflow
+docker/<client>/Dockerfile      one image definition per client
+scripts/images.py               resolve, prepare, build, verify, push, check-public
+```
